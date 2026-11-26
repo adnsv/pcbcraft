@@ -7,6 +7,8 @@
 mod chat;
 mod host;
 mod settings;
+#[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+mod voice;
 
 pub(crate) use chat::{Answer, Approval, Source, Verdict, gate};
 pub(super) use settings::{Form as AgentForm, Request as SettingsRequest};
@@ -37,6 +39,8 @@ pub(super) const TOGGLE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(eg
 const NEW_CHAT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::L);
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
+/// The draft's placeholder.
+const DRAFT_HINT: &str = "Ask about the document or request a change…";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Visibility {
@@ -75,6 +79,9 @@ pub(super) struct Assistant {
     answers: Vec<(Approval, Answer)>,
     /// The saved model was sent to this connection's agent.
     model_restored: bool,
+    /// Dictation into the draft.
+    #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+    voice: voice::Voice,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -299,6 +306,8 @@ impl Assistant {
 
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
     fn chat_shortcuts(&mut self, ctx: &Context) {
+        #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+        self.voice.shortcuts(ctx, self.project.as_deref());
         if ctx.input_mut(|input| input.consume_shortcut(&NEW_CHAT)) {
             self.request_new_chat();
         }
@@ -850,22 +859,36 @@ impl Assistant {
         let running = self.chat.state == State::Running;
         let can_send = has_document && can_edit && self.chat.state == State::Ready && !self.draft.trim().is_empty();
         let draft_id = egui::Id::unique("assistant_draft_input");
+        #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+        let dictating = self.voice.update(ui.ctx(), &mut self.draft, draft_id);
+        #[cfg(not(all(feature = "voice", not(target_arch = "wasm32"))))]
+        let dictating = false;
+        let can_send = can_send && !dictating;
         let enter = can_send
             && human
             && ui.memory(|memory| memory.has_focus(draft_id))
             && ui.input_mut(|input| input.modifiers == egui::Modifiers::NONE && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+        let (hint, mut layouter) = (self.voice.hint().unwrap_or(DRAFT_HINT), self.voice.layouter());
+        #[cfg(not(all(feature = "voice", not(target_arch = "wasm32"))))]
+        let hint = DRAFT_HINT;
         ScrollArea::vertical().id_salt("assistant_draft").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.add_enabled(
-                has_document,
-                TextEdit::multiline(&mut self.draft)
-                    .id(draft_id)
-                    .interactive(human)
-                    .hint_text("Ask about the document or request a change…")
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(8192),
-            );
+            let edit = TextEdit::multiline(&mut self.draft)
+                .id(draft_id)
+                .interactive(human && !dictating)
+                .hint_text(hint)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .char_limit(8192);
+            #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+            let edit = match layouter.as_mut() {
+                Some(layouter) => edit.layouter(layouter),
+                None => edit,
+            };
+            ui.add_enabled(has_document, edit);
         });
+        #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+        self.voice.status(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if running {
                 if pcbcraft_chrome::controls::button(ui, "Stop").clicked() {
@@ -878,6 +901,8 @@ impl Assistant {
                     self.draft.clear();
                 }
             }
+            #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+            self.voice.button(ui, has_document && human, self.project.as_deref());
             if !has_document {
                 ui.label(dim("Open or create a document to start."));
             } else if !self.chat.connected() {

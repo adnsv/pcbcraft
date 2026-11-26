@@ -314,6 +314,64 @@ fn paint_glyph(painter: &egui::Painter, center: Pos2, ink: egui::Color32, fill: 
     }
 }
 
+/// What the composer's dictation button shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mic {
+    /// Ready to start.
+    Idle,
+    /// Recording; the level (0..1) sizes a ring around the button.
+    Listening(f32),
+    /// Loading the speech model or transcribing the last words.
+    Working,
+}
+
+/// A round microphone button for the composer's action row, the same height as the send
+/// action. `label` is the accessible name; `hover` the tooltip.
+pub fn dictate(ui: &mut Ui, mic: Mic, label: &str, hover: &str, enabled: bool) -> egui::Response {
+    let t = Tokens::get();
+    let size = t.control_height + t.space_2;
+    let (_, rect) = ui.allocate_space(vec2(size, size));
+    let response = crate::controls::glyph_target_with_hover(ui, ui.scope_id().with("assistant_dictate"), rect, label, hover, enabled, false);
+    let painter = ui.painter();
+    let center = rect.center();
+    let ink = match mic {
+        Mic::Listening(level) => {
+            // A ring that grows with the voice, so the speaker sees the microphone hears them.
+            let ring = size / 2.0 + t.space_2 * (1.0 + 6.0 * level.clamp(0.0, 1.0).sqrt());
+            painter.circle_stroke(center, ring.min(size / 2.0 + t.space_6), Stroke::new(1.5, t.error.gamma_multiply(0.5)));
+            painter.circle_filled(center, size / 2.0, t.error);
+            egui::Color32::WHITE
+        }
+        Mic::Working => {
+            egui::Spinner::new().size(size).color(t.text_dim).paint_at(ui, rect);
+            t.text_dim
+        }
+        Mic::Idle if !enabled => t.text_dim,
+        Mic::Idle => t.text,
+    };
+    paint_mic(ui.painter(), center, ink);
+    if matches!(mic, Mic::Listening(_) | Mic::Working) {
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
+/// An original microphone glyph: a capsule in a cradle on a stand, about 16 points tall.
+fn paint_mic(painter: &egui::Painter, center: Pos2, ink: egui::Color32) {
+    let at = |x, y| center + vec2(x, y);
+    let stroke = Stroke::new(1.5, ink);
+    painter.rect_filled(Rect::from_min_max(at(-3.0, -8.0), at(3.0, 2.0)), 3, ink);
+    let cradle: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI * i as f32 / 12.0;
+            at(5.5 * a.cos(), -1.5 + 5.5 * a.sin())
+        })
+        .collect();
+    painter.add(Shape::line(cradle, stroke));
+    painter.line_segment([at(0.0, 4.0), at(0.0, 7.5)], stroke);
+    painter.line_segment([at(-3.0, 7.5), at(3.0, 7.5)], stroke);
+}
+
 /// Pin input and actions in the shared composer surface below the scrolling conversation.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn composer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {

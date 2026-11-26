@@ -1,0 +1,4 @@
+target/
+last.wav
+*.wav
+logs/

@@ -10,6 +10,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+voice = ["pcbcraft-app/voice"]
+
 [dependencies]
 pcbcraft-app = { workspace = true }
 eframe = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "pcbcraft-voice"
+description = "Local speech-to-text for the Assistant composer (Whisper via whisper-rs, internal experiment)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# whisper-rs is Unlicense, whisper.cpp MIT, cpal and hound Apache-2.0.
+[dependencies]
+cpal = "=0.18.2"
+hound = "=3.5.1"
+serde_json = { workspace = true }
+whisper-rs = { version = "=0.16.0", features = ["vulkan"] }

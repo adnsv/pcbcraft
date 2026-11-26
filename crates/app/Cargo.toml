@@ -12,6 +12,8 @@ workspace = true
 
 [features]
 performance-harness = ["dep:sha2", "dep:web-sys"]
+# Local dictation in the Assistant composer (internal experiment, desktop only).
+voice = ["dep:pcbcraft-voice"]
 
 [[example]]
 name = "board_perf"
@@ -65,6 +67,7 @@ eframe = { workspace = true, features = ["wayland", "x11"] }
 rfd = "=0.17.2"
 tempfile = "=3.27.0"
 pcbcraft-storage = { workspace = true }
+pcbcraft-voice = { path = "../voice", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
