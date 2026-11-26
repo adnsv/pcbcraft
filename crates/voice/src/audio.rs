@@ -65,7 +65,9 @@ impl Recorder {
         let err = |e| log_error(&format!("microphone stream error: {e}"));
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(config, move |d: &[f32], _: &_| push(&mut d.iter().copied()), err, None)?,
-            cpal::SampleFormat::I16 => device.build_input_stream(config, move |d: &[i16], _: &_| push(&mut d.iter().map(|&s| s as f32 / 32768.0)), err, None)?,
+            cpal::SampleFormat::I16 => {
+                device.build_input_stream(config, move |d: &[i16], _: &_| push(&mut d.iter().map(|&s| s as f32 / 32768.0)), err, None)?
+            }
             other => return Err(format!("unsupported sample format {other:?}").into()),
         };
         stream.play()?;

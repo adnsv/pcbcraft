@@ -34,11 +34,23 @@ pub(super) struct Settings {
     /// The agent picked in the panel, by id; `None` uses the default.
     pub picked: Option<String>,
     pub agents: AgentPrefs,
+    /// The local whisper.cpp server dictation sends audio to.
+    #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+    pub speech_server: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_features: true, toolbar: true, open_at_start: false, connect_at_start: false, picked: None, agents: AgentPrefs::default() }
+        Self {
+            show_features: true,
+            toolbar: true,
+            open_at_start: false,
+            connect_at_start: false,
+            picked: None,
+            agents: AgentPrefs::default(),
+            #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+            speech_server: pcbcraft_voice::DEFAULT_ADDRESS.to_owned(),
+        }
     }
 }
 
@@ -215,6 +227,11 @@ impl Assistant {
             self.settings_changed |=
                 pcbcraft_chrome::controls::checkbox(ui, &mut self.settings.connect_at_start, "Connect the default agent at startup").changed();
             self.settings_changed |= pcbcraft_chrome::controls::checkbox(ui, &mut self.settings.open_at_start, "Open Assistant at startup").changed();
+            #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
+            {
+                ui.separator();
+                self.settings_changed |= self.voice.settings(ui, &mut self.settings.speech_server);
+            }
         });
         request
     }

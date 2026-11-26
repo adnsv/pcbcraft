@@ -307,7 +307,7 @@ impl Assistant {
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
     fn chat_shortcuts(&mut self, ctx: &Context) {
         #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
-        self.voice.shortcuts(ctx, self.project.as_deref());
+        self.voice.shortcuts(ctx, self.project.as_deref(), &self.settings.speech_server);
         if ctx.input_mut(|input| input.consume_shortcut(&NEW_CHAT)) {
             self.request_new_chat();
         }
@@ -902,7 +902,7 @@ impl Assistant {
                 }
             }
             #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
-            self.voice.button(ui, has_document && human, self.project.as_deref());
+            self.voice.button(ui, has_document && human, self.project.as_deref(), &self.settings.speech_server);
             if !has_document {
                 ui.label(dim("Open or create a document to start."));
             } else if !self.chat.connected() {

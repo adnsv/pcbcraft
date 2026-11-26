@@ -1,34 +1,36 @@
 //! Local speech-to-text for the Assistant composer: record from the default microphone,
 //! show a live preview while the person speaks, and return the final text when they stop.
-//! Whisper (large-v3-turbo, q5_0) runs on the GPU through Vulkan; Silero VAD trims silence.
-//! Internal experiment, desktop only; the tuning comes from `experiments/voice-stt`.
+//! Transcription runs in a separately started whisper.cpp server on this computer (see
+//! [`DEFAULT_ADDRESS`]), so PCBCraft builds no C++. Internal experiment, desktop only.
 //!
-//! Models live in `%LOCALAPPDATA%\pcbcraft-voice`. `PCBCRAFT_VOICE_LOG=1` writes each
+//! `PCBCRAFT_VOICE_LOG=1` writes each
 //! recording's `events.jsonl` and `audio.wav` to `%LOCALAPPDATA%\pcbcraft-voice\logs\<time>`,
 //! in the experiment's format, for `voice-stt --replay`. `PCBCRAFT_VOICE_LANG` picks
 //! `en` (default), `ru`, `auto` or `to-en`.
 
 mod audio;
+mod server;
 mod stt;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use server::DEFAULT_ADDRESS;
 pub use stt::Lang;
-use whisper_rs::WhisperContext;
 
 use audio::{Recorder, Tape};
-use stt::{Live, Vad, final_pass};
+use server::Server;
+use stt::{Live, final_pass};
 
 /// Whisper's input sample rate.
 const RATE: u32 = 16_000;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// `%LOCALAPPDATA%\pcbcraft-voice`, where the models (and opt-in logs) live.
+/// `%LOCALAPPDATA%\pcbcraft-voice`, where opt-in logs are written.
 fn home() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("pcbcraft-voice")
 }
@@ -38,7 +40,7 @@ fn home() -> PathBuf {
 pub enum Outcome {
     /// The final transcript; empty when no speech was heard.
     Text(String),
-    /// The model, microphone or transcription failed; the message says which.
+    /// The microphone or the speech server failed; the message says which.
     Failed(String),
 }
 
@@ -70,11 +72,9 @@ impl Drop for Session {
     }
 }
 
-/// Dictation state owned by the UI. At most one recording runs at a time. The Whisper
-/// model loads on the first recording (audio is captured meanwhile) and stays loaded.
+/// Dictation state owned by the UI. At most one recording runs at a time.
 #[derive(Default)]
 pub struct Dictation {
-    whisper: Arc<Mutex<Option<Arc<WhisperContext>>>>,
     session: Option<Session>,
 }
 
@@ -95,7 +95,7 @@ impl Dictation {
         self.session.is_some()
     }
 
-    /// True while the Whisper model is still loading for this recording.
+    /// True while the speech server is still loading its model for this recording.
     pub fn loading(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.loading)
     }
@@ -111,23 +111,35 @@ impl Dictation {
     }
 
     /// Open the default microphone and start a worker that previews and, after
-    /// [`Self::stop`], transcribes the whole recording. `prompt` seeds Whisper with
-    /// project vocabulary (see [`hint_prompt`]); `wake` is called whenever there is
-    /// something new to [`Self::poll`]. Does nothing while busy; fails when the
-    /// microphone cannot be opened.
-    pub fn start(&mut self, prompt: String, wake: impl Fn() + Send + 'static) -> Result<(), String> {
+    /// [`Self::stop`], transcribes the whole recording through the speech server at
+    /// `address`. `prompt` seeds Whisper with project vocabulary (see [`hint_prompt`]);
+    /// `wake` is called whenever there is something new to [`Self::poll`]. Does nothing
+    /// while busy; fails when the address is not on this computer or the microphone cannot
+    /// be opened. An unreachable server ends the recording with [`Outcome::Failed`].
+    pub fn start(&mut self, address: &str, prompt: String, wake: impl Fn() + Send + 'static) -> Result<(), String> {
         if self.busy() {
             return Ok(());
         }
+        let server = Server::new(address)?;
         let recorder = Recorder::start().map_err(|e| format!("Microphone error: {e}"))?;
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let lang = std::env::var("PCBCRAFT_VOICE_LANG").ok().and_then(|c| Lang::parse(&c)).unwrap_or_default();
-        let meta = serde_json::json!({ "mode": "app", "live": true, "hints": !prompt.is_empty(), "lang": lang.code(), "device": recorder.device, "prompt": prompt });
-        let worker = Worker { whisper: self.whisper.clone(), tape: recorder.tape.clone(), prompt, lang, meta, stop: stop.clone(), cancel: cancel.clone(), tx, wake: Box::new(wake) };
+        let meta = serde_json::json!({ "mode": "app", "live": true, "hints": !prompt.is_empty(), "lang": lang.code(), "device": recorder.device, "server": server.address(), "prompt": prompt });
+        let worker =
+            Worker { server, tape: recorder.tape.clone(), prompt, lang, meta, stop: stop.clone(), cancel: cancel.clone(), tx, wake: Box::new(wake) };
         std::thread::Builder::new().name("voice-dictation".into()).spawn(move || worker.run()).map_err(|e| format!("cannot start dictation: {e}"))?;
-        self.session = Some(Session { tape: recorder.tape.clone(), recorder: Some(recorder), stop, cancel, rx, loading: false, stable: String::new(), tail: String::new() });
+        self.session = Some(Session {
+            tape: recorder.tape.clone(),
+            recorder: Some(recorder),
+            stop,
+            cancel,
+            rx,
+            loading: false,
+            stable: String::new(),
+            tail: String::new(),
+        });
         Ok(())
     }
 
@@ -166,9 +178,10 @@ impl Dictation {
     }
 }
 
-/// The background half of a recording: loads models, runs live passes, then the final pass.
+/// The background half of a recording: waits for the server, runs live passes, then the
+/// final pass.
 struct Worker {
-    whisper: Arc<Mutex<Option<Arc<WhisperContext>>>>,
+    server: Server,
     tape: Tape,
     prompt: String,
     lang: Lang,
@@ -185,18 +198,28 @@ impl Worker {
         (self.wake)();
     }
 
-    /// The shared Whisper model, loading it on first use. The lock is held while loading
-    /// so a second recording waits for the same load instead of starting another.
-    fn whisper(&self) -> Result<Arc<WhisperContext>, String> {
-        let mut slot = self.whisper.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ctx) = slot.as_ref() {
-            return Ok(ctx.clone());
+    /// Wait for the server to answer, flagging [`Dictation::loading`] while it loads its
+    /// model. Gives up when nothing answers, or when the recording is stopped first.
+    fn ready(&self) -> Result<(), String> {
+        let mut loading = false;
+        loop {
+            match self.server.health(Duration::from_secs(3)) {
+                Ok(true) => break,
+                Ok(false) if !self.stop.load(Ordering::Relaxed) => {
+                    if !loading {
+                        loading = true;
+                        self.send(Msg::Loading(true));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Ok(false) => return Err("The speech server was still loading its model.".into()),
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        self.send(Msg::Loading(true));
-        let loaded = stt::load(&home().join("ggml-large-v3-turbo-q5_0.bin")).map(Arc::new).map_err(|e| e.to_string());
-        self.send(Msg::Loading(false));
-        *slot = loaded.as_ref().ok().cloned();
-        loaded
+        if loading {
+            self.send(Msg::Loading(false));
+        }
+        Ok(())
     }
 
     fn run(self) {
@@ -211,18 +234,16 @@ impl Worker {
         let started = Instant::now();
         let t = || started.elapsed().as_secs_f32();
         let mut log = SessionLog::create(&self.meta);
-        let models = self.whisper().and_then(|w| Vad::load(&home().join("ggml-silero-v5.1.2.bin")).map(|v| (w, v)).map_err(|e| e.to_string()));
-        let (whisper, mut vad) = match models {
-            Ok(models) => models,
-            Err(e) => return Outcome::Failed(e),
-        };
+        if let Err(e) = self.ready() {
+            return Outcome::Failed(e);
+        }
         let mut live = Live::new(self.lang);
         while !self.stop.load(Ordering::Relaxed) {
             let tick = Instant::now();
             let audio = self.tape.snapshot();
             if audio.len() >= RATE as usize / 2 {
                 let at = t();
-                match live.step(&whisper, &mut vad, &audio, &self.prompt) {
+                match live.step(&self.server, &audio, &self.prompt) {
                     Ok(pass) => {
                         log.write(&pass.json("pass", at));
                         if pass.shown() {
@@ -232,7 +253,7 @@ impl Worker {
                     Err(e) => return Outcome::Failed(e.to_string()),
                 }
             }
-            // A few passes a second is plenty; don't keep the GPU flat out.
+            // A few passes a second is plenty; the server runs one request at a time.
             std::thread::sleep(Duration::from_millis(250).saturating_sub(tick.elapsed()));
         }
         let audio = self.tape.snapshot();
@@ -243,7 +264,7 @@ impl Worker {
         }
         log.write(&serde_json::json!({ "t": t(), "event": "stop", "audio": stt::secs(audio.len()) }));
         let at = t();
-        match final_pass(&whisper, &mut vad, &audio, &self.prompt, self.lang) {
+        match final_pass(&self.server, &audio, &self.prompt, self.lang) {
             Ok(pass) => {
                 log.write(&pass.json("final", at));
                 Outcome::Text(pass.committed)
@@ -289,12 +310,25 @@ impl SessionLog {
     }
 }
 
+/// Check the speech server at `address` for Preferences → AI: it must be on this computer,
+/// answer, and transcribe a moment of silence. Blocks for up to a few seconds; the answer
+/// says how long the transcription took, or what went wrong.
+pub fn check_server(address: &str) -> Result<String, String> {
+    let server = Server::new(address)?;
+    if !server.health(Duration::from_secs(3)).map_err(|e| e.to_string())? {
+        return Ok(format!("{} answers and is still loading its model.", server.address()));
+    }
+    let started = Instant::now();
+    server.transcribe(&[0.0; RATE as usize], "", Lang::English, false).map_err(|e| e.to_string())?;
+    Ok(format!("{} is ready: it transcribed a test clip in {:.2} s.", server.address(), started.elapsed().as_secs_f32()))
+}
+
 /// Whisper's initial prompt from project vocabulary: part references, values, then
 /// net and pin names, written as punctuated sentences because Whisper copies the
 /// prompt's style. Whisper keeps only the last ~224 prompt tokens, so the prompt stops
 /// near 500 characters; earlier entries in each list win.
 pub fn hint_prompt(parts: &[String], values: &[String], names: &[String]) -> String {
-    let mut prompt = String::from("We are editing a circuit board in PCBCraft.");
+    let mut prompt = String::from("We are editing a circuit board in PCBCraft, which works like KiCad.");
     for (lead, list) in [(" The parts are ", parts), (" Values include ", values), (" Nets and pins include ", names)] {
         let mut sentence = String::new();
         for word in list {
@@ -320,6 +354,6 @@ mod tests {
     fn hint_prompt_lists_vocabulary_in_sentences() {
         let s = |v: &[&str]| v.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
         let prompt = hint_prompt(&s(&["R1", "U2"]), &s(&["10k"]), &[]);
-        assert_eq!(prompt, "We are editing a circuit board in PCBCraft. The parts are R1, U2. Values include 10k.");
+        assert_eq!(prompt, "We are editing a circuit board in PCBCraft, which works like KiCad. The parts are R1, U2. Values include 10k.");
     }
 }

@@ -1,18 +1,10 @@
-//! Whisper transcription, Silero voice-activity detection and the live-preview passes,
-//! moved from `experiments/voice-stt` (same tuning; replay its logs to compare).
+//! The live-preview passes and the final pass over a recording, transcribed by a local
+//! whisper.cpp server (see [`crate::server`]). The tuning comes from `experiments/voice-stt`.
 
 use std::ops::Range;
-use std::path::Path;
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
-
+use crate::server::{Server, Transcript};
 use crate::{Error, RATE};
-
-/// Load a ggml Whisper model (on the GPU through Vulkan).
-pub(crate) fn load(model: &Path) -> Result<WhisperContext, Error> {
-    whisper_rs::install_logging_hooks();
-    WhisperContext::new_with_params(model, WhisperContextParameters::default()).map_err(|e| format!("cannot load {}: {e}", model.display()).into())
-}
 
 /// Which language Whisper writes. Forcing English on other speech makes Whisper
 /// translate it, which `ToEnglish` asks for explicitly.
@@ -43,70 +35,23 @@ impl Lang {
         [Lang::Auto, Lang::English, Lang::Russian, Lang::ToEnglish].into_iter().find(|l| l.code() == code)
     }
 
-    fn apply(self, params: &mut FullParams) {
-        let (language, translate) = match self {
+    /// The server's `language` field and whether to translate into English.
+    pub(crate) fn fields(self) -> (&'static str, bool) {
+        match self {
             Lang::Auto => ("auto", false),
             Lang::English => ("en", false),
             Lang::Russian => ("ru", false),
             Lang::ToEnglish => ("auto", true),
-        };
-        params.set_language(Some(language));
-        params.set_translate(translate);
-    }
-}
-
-/// One Whisper run: the cleaned text plus what it was cleaned from, for the log.
-struct Transcript {
-    text: String,
-    raw: String,
-    no_speech: Vec<f32>,
-    confidence: Vec<f32>,
-}
-
-/// Transcribe 16 kHz mono `audio` greedily as one segment, seeding the decoder with
-/// `prompt`. Segments Whisper itself rates as likely silence are dropped, then [`clean`].
-fn transcribe_full(ctx: &WhisperContext, audio: &[f32], prompt: &str, lang: Lang) -> Result<Transcript, Error> {
-    let mut state = ctx.create_state()?;
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    lang.apply(&mut params);
-    params.set_n_threads(threads());
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_no_timestamps(true);
-    if !prompt.is_empty() {
-        params.set_initial_prompt(prompt);
-    }
-    // Whisper needs at least one second; pad short clips with silence.
-    let mut padded = audio.to_vec();
-    padded.resize(padded.len().max(RATE as usize + RATE as usize / 10), 0.0);
-    // Keep the full 30 s encoder window: shrinking it made live passes over cut-off
-    // speech loop, and on the GPU the full window is fast enough.
-    let seconds = padded.len() as f32 / RATE as f32;
-    // A dictated clip is one utterance. Cap its length at ~6 tokens per spoken second
-    // so a repetition loop cannot run on.
-    params.set_single_segment(true);
-    params.set_max_tokens((seconds * 6.0) as i32 + 16);
-    params.set_suppress_nst(true);
-    state.full(params, &padded)?;
-    let (mut text, mut raw, mut no_speech, mut confidence) = (String::new(), String::new(), Vec::new(), Vec::new());
-    for i in 0..state.full_n_segments() {
-        if let Some(segment) = state.get_segment(i) {
-            let words = segment.to_str_lossy()?;
-            raw.push_str(&words);
-            no_speech.push(segment.no_speech_probability());
-            let probs: Vec<f32> = (0..segment.n_tokens())
-                .filter_map(|j| segment.get_token(j))
-                .filter(|t| t.to_str_lossy().is_ok_and(|s| !s.starts_with("[_") && !s.starts_with("<|")))
-                .map(|t| t.token_probability())
-                .collect();
-            confidence.push(if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 });
-            if segment.no_speech_probability() < 0.6 {
-                text.push_str(&words);
-            }
         }
     }
-    Ok(Transcript { text: clean(&text), raw: raw.trim().to_owned(), no_speech, confidence })
+}
+
+/// Transcribe `audio` and drop what [`clean`] rejects. Segments Whisper itself rates as
+/// likely silence are left out of the text but kept in `raw` for the log.
+fn transcribe(server: &Server, audio: &[f32], prompt: &str, lang: Lang) -> Result<Transcript, Error> {
+    let mut transcript = server.transcribe(audio, prompt, lang, false)?;
+    transcript.text = clean(&transcript.text);
+    Ok(transcript)
 }
 
 /// What one transcription pass saw and decided; logged as one `events.jsonl` line.
@@ -127,7 +72,17 @@ pub(crate) struct Pass {
 
 impl Pass {
     fn new(audio: &[f32], verdict: &str) -> Self {
-        Self { audio_secs: secs(audio.len()), speech: None, raw: String::new(), no_speech: Vec::new(), confidence: Vec::new(), verdict: verdict.into(), committed: String::new(), tail: String::new(), secs: 0.0 }
+        Self {
+            audio_secs: secs(audio.len()),
+            speech: None,
+            raw: String::new(),
+            no_speech: Vec::new(),
+            confidence: Vec::new(),
+            verdict: verdict.into(),
+            committed: String::new(),
+            tail: String::new(),
+            secs: 0.0,
+        }
     }
 
     /// True when the preview should show this pass's text.
@@ -175,11 +130,11 @@ impl Live {
     /// Transcribe everything recorded so far (`audio`, from the recording's start) from
     /// the first speech onward and update the committed words. Passes with no speech,
     /// no text, a loop, or more words than the speech could hold leave the state as is.
-    pub(crate) fn step(&mut self, whisper: &WhisperContext, vad: &mut Vad, audio: &[f32], prompt: &str) -> Result<Pass, Error> {
+    pub(crate) fn step(&mut self, server: &Server, audio: &[f32], prompt: &str) -> Result<Pass, Error> {
         let started = std::time::Instant::now();
         let mut pass = Pass::new(audio, "no speech");
         pass.committed = self.committed.join(" ");
-        let Some(range) = vad.speech(audio)? else {
+        let Some(range) = speech(audio) else {
             pass.secs = started.elapsed().as_secs_f32();
             return Ok(pass);
         };
@@ -196,7 +151,7 @@ impl Live {
             return Ok(pass);
         }
         self.last_clip = Some(clip.clone());
-        let transcript = transcribe_full(whisper, &audio[clip], prompt, self.lang)?;
+        let transcript = transcribe(server, &audio[clip], prompt, self.lang)?;
         (pass.raw, pass.no_speech, pass.confidence) = (transcript.raw, transcript.no_speech, transcript.confidence);
         let words: Vec<String> = transcript.text.split_whitespace().map(str::to_owned).collect();
         let speech_secs = secs(range.end - range.start);
@@ -224,14 +179,16 @@ impl Live {
     }
 }
 
-/// The final pass over a whole recording: VAD-trimmed to the speech, no agreement.
-/// `committed` holds the text, empty when no speech was heard.
-pub(crate) fn final_pass(whisper: &WhisperContext, vad: &mut Vad, audio: &[f32], prompt: &str, lang: Lang) -> Result<Pass, Error> {
+/// The final pass over a whole recording, trimmed to the speech, with the server's own
+/// voice detection on when it has a model for it. No agreement. `committed` holds the
+/// text, empty when no speech was heard.
+pub(crate) fn final_pass(server: &Server, audio: &[f32], prompt: &str, lang: Lang) -> Result<Pass, Error> {
     let started = std::time::Instant::now();
     let mut pass = Pass::new(audio, "no speech");
-    if let Some(range) = vad.speech(audio)? {
+    if let Some(range) = speech(audio) {
         pass.speech = Some((secs(range.start), secs(range.end)));
-        let transcript = transcribe_full(whisper, &audio[range], prompt, lang)?;
+        let mut transcript = server.transcribe(&audio[range], prompt, lang, true)?;
+        transcript.text = clean(&transcript.text);
         pass.verdict = if transcript.text.is_empty() { "empty".into() } else { "shown".into() };
         (pass.raw, pass.no_speech, pass.confidence, pass.committed) = (transcript.raw, transcript.no_speech, transcript.confidence, transcript.text);
     }
@@ -265,9 +222,41 @@ fn clean(text: &str) -> String {
 /// syllables ("lalala", "hala"). Used only to reject utterances made entirely of such words.
 fn sound_word(word: &str) -> bool {
     const NAMED: &[&str] = &[
-        "cough", "coughs", "coughing", "sneeze", "sneezes", "laugh", "laughs", "laughing", "laughter", "sigh", "sighs", "sniff",
-        "sniffs", "clap", "claps", "clapping", "applause", "music", "noise", "breath", "breathing", "ahem", "whistle", "whistling",
-        "hum", "humming", "uh", "um", "umm", "hmm", "mhm", "mm", "mmm", "er", "erm",
+        "cough",
+        "coughs",
+        "coughing",
+        "sneeze",
+        "sneezes",
+        "laugh",
+        "laughs",
+        "laughing",
+        "laughter",
+        "sigh",
+        "sighs",
+        "sniff",
+        "sniffs",
+        "clap",
+        "claps",
+        "clapping",
+        "applause",
+        "music",
+        "noise",
+        "breath",
+        "breathing",
+        "ahem",
+        "whistle",
+        "whistling",
+        "hum",
+        "humming",
+        "uh",
+        "um",
+        "umm",
+        "hmm",
+        "mhm",
+        "mm",
+        "mmm",
+        "er",
+        "erm",
     ];
     const SYLLABLES: &[&str] = &["la", "li", "lo", "ha", "na", "da", "ta", "ya", "ah", "oh", "uh", "a", "o", "m", "h"];
     // Can `rest` be split entirely into babble syllables?
@@ -277,39 +266,27 @@ fn sound_word(word: &str) -> bool {
     NAMED.contains(&word) || (word.chars().all(|c| c.is_ascii_alphabetic()) && babble(word))
 }
 
-/// Silero voice-activity detection (whisper.cpp's built-in VAD), used to skip
-/// transcription when nobody is speaking and to cut leading and trailing silence.
-pub(crate) struct Vad(whisper_rs::WhisperVadContext);
-
-impl Vad {
-    /// Load the Silero model on the CPU (it is tiny and keeps the GPU free for Whisper).
-    pub(crate) fn load(model: &Path) -> Result<Self, Error> {
-        let mut params = whisper_rs::WhisperVadContextParams::new();
-        params.set_use_gpu(false);
-        params.set_n_threads(2);
-        let path = model.to_str().ok_or("VAD model path is not UTF-8")?;
-        Ok(Self(whisper_rs::WhisperVadContext::new(path, params).map_err(|e| format!("cannot load {}: {e}", model.display()))?))
+/// Where speech is in 16 kHz `audio`: from the first to the last loud 30 ms frame, padded
+/// by 0.2 s each side, or `None` when fewer than 0.25 s of frames are loud. A frame is loud
+/// above four times the clip's quiet level (its 20th-percentile frame), and never below a
+/// floor that keeps a silent microphone's hiss out. Used to skip live passes over silence
+/// and to trim silence before transcribing; the server's own voice detection refines the
+/// final pass.
+pub(crate) fn speech(audio: &[f32]) -> Option<Range<usize>> {
+    const FRAME: usize = RATE as usize * 30 / 1000;
+    const PAD: usize = RATE as usize / 5;
+    let levels: Vec<f32> = audio.chunks(FRAME).map(|f| (f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).sqrt()).collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f32::total_cmp);
+    let quiet = sorted.get(sorted.len() / 5).copied()?;
+    let threshold = (quiet * 4.0).max(0.008);
+    let loud: Vec<usize> = levels.iter().enumerate().filter(|(_, l)| **l > threshold).map(|(i, _)| i).collect();
+    if loud.len() * FRAME < RATE as usize / 4 {
+        return None;
     }
-
-    /// The sample range from the start of the first speech segment to the end of the
-    /// last one in 16 kHz `audio`, padded by 0.2 s each side; `None` when there is no speech.
-    fn speech(&mut self, audio: &[f32]) -> Result<Option<Range<usize>>, Error> {
-        let mut params = whisper_rs::WhisperVadParams::new();
-        params.set_threshold(0.5);
-        params.set_min_speech_duration(250);
-        params.set_min_silence_duration(300);
-        params.set_speech_pad(200);
-        let segments = self.0.segments_from_samples(params, audio)?;
-        let n = segments.num_segments();
-        if n == 0 {
-            return Ok(None);
-        }
-        // Timestamps are in centiseconds.
-        let at = |cs: f32| ((cs / 100.0 * RATE as f32) as usize).min(audio.len());
-        let start = segments.get_segment_start_timestamp(0).map_or(0, at);
-        let end = segments.get_segment_end_timestamp(n - 1).map_or(audio.len(), at);
-        Ok((start < end).then_some(start..end))
-    }
+    let start = (loud.first()? * FRAME).saturating_sub(PAD);
+    let end = ((loud.last()? + 1) * FRAME + PAD).min(audio.len());
+    (start < end).then_some(start..end)
 }
 
 /// True when `words` loops: some 3-word phrase appears three or more times.
@@ -322,25 +299,47 @@ fn repeats(words: &[String]) -> bool {
     })
 }
 
-/// Worker threads for Whisper: `VOICE_THREADS`, else half the logical CPUs (physical cores).
-fn threads() -> i32 {
-    std::env::var("VOICE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(1) as i32))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, speech};
+    use crate::RATE;
+
+    /// Silence and hiss are not speech; a loud stretch is found, padded by 0.2 s.
+    #[test]
+    fn finds_speech_by_loudness() {
+        let second = RATE as usize;
+        let hiss: Vec<f32> = (0..2 * second).map(|i| if i % 2 == 0 { 0.002 } else { -0.002 }).collect();
+        assert_eq!(speech(&vec![0.0; 2 * second]), None);
+        assert_eq!(speech(&hiss), None);
+        let mut talk = hiss.clone();
+        talk.extend((0..second).map(|i| 0.2 * (i as f32 * 0.07).sin()));
+        talk.extend(&hiss);
+        let range = speech(&talk).unwrap_or_default();
+        assert!(range.start.abs_diff(2 * second - second / 5) < 500 && range.end.abs_diff(3 * second + second / 5) < 500, "{range:?}");
+    }
 
     #[test]
     fn drops_utterances_made_only_of_sounds() {
-        for noise in ["Cough, Cough, Cough, Cough.", "Hala hala.", "HALALALA", "Oh la la la.", "Alia alia.", "Uh...", "Hmm.", "(coughs)", "...", "Thank you."] {
+        for noise in
+            ["Cough, Cough, Cough, Cough.", "Hala hala.", "HALALALA", "Oh la la la.", "Alia alia.", "Uh...", "Hmm.", "(coughs)", "...", "Thank you."]
+        {
             assert_eq!(clean(noise), "", "{noise}");
         }
     }
 
     #[test]
     fn keeps_real_speech_even_when_it_mentions_sounds() {
-        for speech in ["Done.", "Sorry.", "No.", "Hi.", "Yes", "This coughing, yeah, I was making that noise.", "I said Lala.", "Move R5 to U2.", "Да, понятно."] {
+        for speech in [
+            "Done.",
+            "Sorry.",
+            "No.",
+            "Hi.",
+            "Yes",
+            "This coughing, yeah, I was making that noise.",
+            "I said Lala.",
+            "Move R5 to U2.",
+            "Да, понятно.",
+        ] {
             assert_eq!(clean(speech), speech, "{speech}");
         }
     }

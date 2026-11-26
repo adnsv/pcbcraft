@@ -22,11 +22,21 @@ pub(super) struct Voice {
     /// The recording was started by holding Ctrl+Space and stops on release.
     hold: bool,
     /// The last outcome worth mentioning ("No speech heard", an error), until the next recording.
-    note: Option<String>,
+    note: Option<Note>,
     /// Where the current recording goes in the draft, from its first frame until its outcome.
     insert: Option<Insert>,
     /// Byte range of the preview words that may still change, for dimming them in the draft.
     tentative: Option<Range<usize>>,
+    /// The speech server check started from Preferences → AI, and its last answer.
+    check: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    checked: Option<Result<String, String>>,
+}
+
+/// A message below the draft until the next recording; problems show in the error colour.
+#[derive(Debug)]
+enum Note {
+    Info(String),
+    Problem(String),
 }
 
 /// The draft as it was when a recording started, and the part of it the words replace.
@@ -71,35 +81,85 @@ impl Insert {
 impl Voice {
     /// Handle the dictation keys while the conversation owns the keyboard: Ctrl+M toggles,
     /// Ctrl+Space starts a hold-to-talk recording, Escape discards a recording.
-    pub(super) fn shortcuts(&mut self, ctx: &Context, project: Option<&Project>) {
+    pub(super) fn shortcuts(&mut self, ctx: &Context, project: Option<&Project>, server: &str) {
         if ctx.input_mut(|input| input.consume_shortcut(&TOGGLE)) {
-            self.toggle(ctx, project);
+            self.toggle(ctx, project, server);
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Space)) && !self.dictation.busy() {
-            self.start(ctx, project);
+            self.start(ctx, project, server);
             self.hold = true;
         }
         if self.dictation.recording() && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             self.dictation.cancel();
             self.hold = false;
-            self.note = Some("Recording discarded.".into());
+            self.note = Some(Note::Info("Recording discarded.".into()));
         }
     }
 
     /// Start a recording, or stop the one in progress.
-    fn toggle(&mut self, ctx: &Context, project: Option<&Project>) {
+    fn toggle(&mut self, ctx: &Context, project: Option<&Project>, server: &str) {
         if self.dictation.recording() {
             self.dictation.stop();
             self.hold = false;
         } else if !self.dictation.busy() {
-            self.start(ctx, project);
+            self.start(ctx, project, server);
         }
     }
 
-    /// Open the microphone with the open project's vocabulary as Whisper's hints.
-    fn start(&mut self, ctx: &Context, project: Option<&Project>) {
+    /// Open the microphone, sending audio to the speech server at `server` with the open
+    /// project's vocabulary as Whisper's hints.
+    fn start(&mut self, ctx: &Context, project: Option<&Project>, server: &str) {
         let repaint = ctx.clone();
-        self.note = self.dictation.start(project.map(hints).unwrap_or_default(), move || repaint.request_repaint()).err();
+        self.note = self.dictation.start(server, project.map(hints).unwrap_or_default(), move || repaint.request_repaint()).err().map(Note::Problem);
+    }
+
+    /// Preferences → AI → Dictation: the speech server address and a Test that asks the
+    /// server to transcribe a moment of silence. Returns true when the address changed.
+    pub(super) fn settings(&mut self, ui: &mut Ui, server: &mut String) -> bool {
+        if let Some(answer) = self.check.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.checked = Some(answer);
+            self.check = None;
+        }
+        ui.strong("Dictation");
+        ui.label(dim(
+            "A whisper.cpp speech server on this computer transcribes dictation. Start it from Start menu → Whisper Server before dictating.",
+        ));
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let label = ui.label("Speech server");
+            changed = pcbcraft_chrome::controls::text(ui, server).labelled_by(label.id).changed();
+            let testing = self.check.is_some();
+            if pcbcraft_chrome::controls::enabled_button(ui, !testing, "Test").clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (address, repaint) = (server.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(pcbcraft_voice::check_server(&address));
+                    repaint.request_repaint();
+                });
+                self.check = Some(rx);
+                self.checked = None;
+            }
+            if server.trim() != pcbcraft_voice::DEFAULT_ADDRESS && pcbcraft_chrome::controls::button(ui, "Default").clicked() {
+                *server = pcbcraft_voice::DEFAULT_ADDRESS.to_owned();
+                changed = true;
+            }
+            if testing {
+                ui.spinner();
+            }
+        });
+        match &self.checked {
+            Some(Ok(answer)) => {
+                ui.label(dim(answer));
+            }
+            Some(Err(error)) => {
+                ui.label(pcbcraft_chrome::shell::error(error));
+            }
+            None => {}
+        }
+        if changed {
+            self.checked = None;
+        }
+        changed
     }
 
     /// Stop a hold-to-talk recording once Ctrl+Space is released, write the preview into
@@ -133,8 +193,8 @@ impl Voice {
             Some(outcome) => {
                 draft.clone_from(&insert.original);
                 self.note = Some(match outcome {
-                    Outcome::Failed(error) => format!("Dictation failed: {error}"),
-                    Outcome::Text(_) => "No speech heard.".into(),
+                    Outcome::Failed(error) => Note::Problem(error),
+                    Outcome::Text(_) => Note::Info("No speech heard.".into()),
                 });
                 self.insert = None;
             }
@@ -203,13 +263,19 @@ impl Voice {
 
     /// The last note ("No speech heard", an error) below the draft, while idle.
     pub(super) fn status(&self, ui: &mut Ui) {
-        if let Some(note) = self.note.as_ref().filter(|_| !self.dictation.busy()) {
-            ui.label(dim(note));
+        match self.note.as_ref().filter(|_| !self.dictation.busy()) {
+            Some(Note::Info(note)) => {
+                ui.label(dim(note));
+            }
+            Some(Note::Problem(problem)) => {
+                ui.add(egui::Label::new(pcbcraft_chrome::shell::error(problem)).wrap());
+            }
+            None => {}
         }
     }
 
     /// The microphone button for the composer's action row, left of Send.
-    pub(super) fn button(&mut self, ui: &mut Ui, enabled: bool, project: Option<&Project>) {
+    pub(super) fn button(&mut self, ui: &mut Ui, enabled: bool, project: Option<&Project>, server: &str) {
         let recording = self.dictation.recording();
         let (mic, label, hover) = if recording {
             (Mic::Listening(self.dictation.level()), "Stop dictation", "Stop dictation (Ctrl+M) · Esc discards")
@@ -220,7 +286,7 @@ impl Voice {
         };
         let enabled = enabled && (recording || !self.dictation.busy());
         if pcbcraft_chrome::assistant::dictate(ui, mic, label, hover, enabled).clicked() {
-            self.toggle(ui.ctx(), project);
+            self.toggle(ui.ctx(), project, server);
         }
     }
 }
